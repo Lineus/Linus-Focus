@@ -10,6 +10,12 @@ import '../utils/constants.dart';
 import '../services/app_monitor_service.dart';
 import 'settings_screen.dart';
 
+enum PermissionDialogResult {
+  cancel, // 用户取消
+  continueWithout, // 继续但不授予权限
+  openedSettings, // 用户打开了设置
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -52,21 +58,28 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!hasUsage) {
       // 提示用户授予权限，并提供直接打开设置页的按钮
       if (!mounted) return;
-      final opened = await showDialog<bool>(
+      final result = await showDialog<PermissionDialogResult>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('需要额外权限'),
           content: Text(PermissionService.getPermissionHint()),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () =>
+                  Navigator.pop(context, PermissionDialogResult.cancel),
               child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(
+                  context, PermissionDialogResult.continueWithout),
+              child: const Text('继续'),
             ),
             TextButton(
               onPressed: () async {
                 await PermissionService.requestUsageStatsPermission();
-                // 打开系统设置后返回到应用，关闭对话框并标记已打开
-                if (mounted) Navigator.pop(context, true);
+                // 返回给父窗口一个标志，表示用户已打开设置
+                if (mounted)
+                  Navigator.pop(context, PermissionDialogResult.openedSettings);
               },
               child: const Text('打开设置'),
             ),
@@ -74,20 +87,51 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
 
-      if (opened != true) return;
+      // 根据用户选择处理
+      switch (result) {
+        case PermissionDialogResult.cancel:
+          return; // 用户取消，直接返回
 
-      // 用户已打开系统设置，等待用户返回并重新检查权限
-      await Future.delayed(const Duration(seconds: 1));
-      final granted = await PermissionService.hasUsageStatsPermission();
-      if (!granted) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('未授予使用权限，无法启用后台检测')),
-          );
-        }
-        return;
+        case PermissionDialogResult.continueWithout:
+          // 用户选择"继续"，即使没有权限也继续执行
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('注意：由于缺少权限，应用锁定功能可能无法正常工作'),
+                duration: Duration(seconds: 3),
+              ),
+            );
+          }
+          // 继续执行下面的流程
+          break;
+
+        case PermissionDialogResult.openedSettings:
+          // 用户已打开系统设置，等待用户返回并重新检查权限
+          await Future.delayed(const Duration(seconds: 1));
+          final granted = await PermissionService.hasUsageStatsPermission();
+          if (!granted) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('未授予使用权限，应用锁定功能可能无法正常工作'),
+                  duration: Duration(seconds: 3),
+                ),
+              );
+            }
+          }
+          break;
+
+        default:
+          return; // 默认取消
       }
     }
+
+    // 继续执行专注流程
+    _continueFocusSession();
+  }
+
+// 继续专注流程的方法
+  Future<void> _continueFocusSession() async {
     if (_lockedApps.isEmpty) {
       // 如果没选择应用，跳转到选择页面
       final selectedApps = await Navigator.push<List<AppInfo>>(
@@ -96,7 +140,7 @@ class _HomeScreenState extends State<HomeScreen> {
           builder: (context) => const AppSelectionScreen(),
         ),
       );
-      
+
       if (selectedApps == null || selectedApps.isEmpty) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -105,25 +149,26 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         return;
       }
-      
+
       setState(() => _lockedApps = selectedApps);
     }
-    
+
     // 保存锁定的应用
     await AppLockerService.saveLockedApps(_lockedApps);
-    
+
     // 启动应用监听服务
     AppMonitorService.startMonitoring(_lockedApps);
-    
+
     // 启动定时器
     _timerService.startSession(
       duration: Duration(minutes: _selectedDuration),
       lockedApps: _lockedApps.map((app) => app.packageName).toList(),
     );
-    
+
     // 启动应用锁定服务
-    AppLockerService.startLockingService(context, _timerService.currentSession!);
-    
+    AppLockerService.startLockingService(
+        context, _timerService.currentSession!);
+
     // 跳转到锁定页面
     if (mounted) {
       Navigator.push(
@@ -149,10 +194,11 @@ class _HomeScreenState extends State<HomeScreen> {
     final selectedApps = await Navigator.push<List<AppInfo>>(
       context,
       MaterialPageRoute(
-        builder: (context) => AppSelectionScreen(initialSelectedApps: _lockedApps),
+        builder: (context) =>
+            AppSelectionScreen(initialSelectedApps: _lockedApps),
       ),
     );
-    
+
     if (selectedApps != null) {
       setState(() => _lockedApps = selectedApps);
       await AppLockerService.saveLockedApps(_lockedApps);
@@ -191,7 +237,8 @@ class _HomeScreenState extends State<HomeScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('已锁定应用：', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            const Text('已锁定应用：',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             TextButton(
               onPressed: _manageLockedApps,
               child: const Text('管理(可能要点两次)'),
@@ -199,7 +246,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         const SizedBox(height: 8),
-        
         if (_lockedApps.isEmpty)
           const Text(
             '未选择应用，点击"开始专注"选择',
@@ -226,7 +272,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   );
                 }).toList(),
               ),
-              
+
               // 如果超过3个，显示更多提示
               if (_lockedApps.length > 3)
                 Padding(
@@ -257,11 +303,10 @@ class _HomeScreenState extends State<HomeScreen> {
             _startFocusSession();
           }
         },
-        icon: Icon(_timerService.isSessionActive ? Icons.stop : Icons.play_arrow),
+        icon:
+            Icon(_timerService.isSessionActive ? Icons.stop : Icons.play_arrow),
         label: Text(
-          _timerService.isSessionActive 
-            ? '结束专注' 
-            : '开始$_selectedDuration分钟专注',
+          _timerService.isSessionActive ? '结束专注' : '开始$_selectedDuration分钟专注',
         ),
         style: ElevatedButton.styleFrom(
           backgroundColor: Color(AppConstants.primaryColor),
@@ -301,7 +346,7 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (context, snapshot) {
         final session = _timerService.getUpdatedSession();
         if (session == null) return const SizedBox();
-        
+
         return Card(
           elevation: 4,
           child: Padding(
@@ -317,7 +362,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   borderRadius: BorderRadius.circular(5),
                 ),
                 const SizedBox(height: 15),
-                
+
                 // 时间信息
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -328,43 +373,44 @@ class _HomeScreenState extends State<HomeScreen> {
                         const Text('已进行', style: TextStyle(color: Colors.grey)),
                         Text(
                           '${(session.progress * 100).toStringAsFixed(1)}%',
-                          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                          style: const TextStyle(
+                              fontSize: 20, fontWeight: FontWeight.bold),
                         ),
                       ],
                     ),
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        const Text('剩余时间', style: TextStyle(color: Colors.grey)),
+                        const Text('剩余时间',
+                            style: TextStyle(color: Colors.grey)),
                         Text(
                           session.remainingTimeString,
                           style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.bold,
-                            color: session.isTimeUp ? Colors.green : Colors.black,
+                            color:
+                                session.isTimeUp ? Colors.green : Colors.black,
                           ),
                         ),
                       ],
                     ),
                   ],
                 ),
-                
+
                 const SizedBox(height: 15),
-                
+
                 // 提示信息
                 Text(
-                  session.isTimeUp
-                    ? '专注时间已结束，点击下方按钮解锁'
-                    : '专注进行中，请勿打开被锁定的应用',
+                  session.isTimeUp ? '专注时间已结束，点击下方按钮解锁' : '专注进行中，请勿打开被锁定的应用',
                   style: TextStyle(
                     color: session.isTimeUp ? Colors.green : Colors.orange,
                     fontSize: 14,
                   ),
                   textAlign: TextAlign.center,
                 ),
-                
+
                 const SizedBox(height: 10),
-                
+
                 // 锁定的应用数量
                 Text(
                   '已锁定 ${_lockedApps.length} 个应用',
@@ -438,8 +484,7 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 30),
 
             // 时长选择器
-            if (!_timerService.isSessionActive)
-              _buildDurationSelector(),
+            if (!_timerService.isSessionActive) _buildDurationSelector(),
 
             const Spacer(),
 
